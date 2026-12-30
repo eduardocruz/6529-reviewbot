@@ -7502,6 +7502,7 @@ appServer.handleGitHubWebhook({
   const manifestConversionSummary = await runManifestConversionSmoke();
   assert.equal(manifestConversionSummary.credentials.webhookSecret, "set");
   await runGlmSwarmRunnerSmoke();
+  runCappedAlertReadSmoke();
   const githubActorContext = await githubActorContextPromise;
   assert.equal(githubActorContext.login, "maintainer");
   assert.equal(githubActorContext.permission, "write");
@@ -10001,6 +10002,92 @@ async function runManifestConversionSmoke() {
     }
   );
   return summary;
+}
+
+// Runs the scheduled check in a child process where a stand-in AWS CLI holds one $1 event every
+// 5 minutes and a $7,000 monthly cap.
+function cappedAlertCheckForSmoke(eventCount, env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "6529-capped-alert-smoke-"));
+  try {
+    const scriptPath = path.join(dir, "check.cjs");
+    const input = {
+      eventCount,
+      record: usageEventRecordForPaging(1),
+      modulePath: path.resolve(__dirname, "..", "src", "scheduled-spend-check.cjs"),
+    };
+    fs.writeFileSync(
+      scriptPath,
+      `(${cappedAlertCheckChild.toString()})(${JSON.stringify(input)});\n`,
+      "utf8"
+    );
+    const output = childProcess.execFileSync(process.execPath, [scriptPath], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot || "",
+        REVIEWBOT_ALERTS_ENABLED: "true",
+        REVIEWBOT_ALERTS_NOTIFY_MODE: "none",
+        REVIEWBOT_ALERTS_JOB_HEALTH_ENABLED: "false",
+        REVIEW_USAGE_AWS_REGION: "us-east-1",
+        REVIEW_USAGE_DB_RESOURCE_ARN: "resource",
+        REVIEW_USAGE_DB_SECRET_ARN: "secret",
+        REVIEW_USAGE_DB_NAME: "reviewbot",
+        REVIEWBOT_DATA_API_CLIENT: "aws-cli",
+        ...env,
+      },
+    });
+    return JSON.parse(output);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function cappedAlertCheckChild({ eventCount, record, modulePath }) {
+  const childProcess = require("child_process");
+  const fs = require("fs");
+  const now = new Date("2026-06-30T12:00:00.000Z");
+  const text = (value) => ({ stringValue: String(value) });
+  childProcess.execFileSync = (_file, args) => {
+    const payload = JSON.parse(fs.readFileSync(args[args.length - 1].slice("file://".length), "utf8"));
+    if (payload.sql.includes("ai_review_budget_policies")) {
+      const totals = [288, 500, eventCount].map(text);
+      const none = { isNull: true };
+      const policy = [text("global"), text("*"), none, none, text(7000), { booleanValue: true }];
+      return JSON.stringify({ records: [[...policy, ...totals]] });
+    }
+    const parameter = (name) => payload.parameters.find((item) => item.name === name).value.longValue;
+    const offset = parameter("offset");
+    const count = Math.max(0, Math.min(parameter("limit"), eventCount - offset));
+    const records = Array.from({ length: count }, (_item, index) => {
+      const event = [...record];
+      event[0] = text(new Date(now.getTime() - (offset + index + 1) * 300000).toISOString());
+      event[17] = text(1);
+      return event;
+    });
+    return JSON.stringify({ records });
+  };
+  require(modulePath)
+    .runScheduledSpendCheck({ dryRun: true, now })
+    .then((result) => process.stdout.write(JSON.stringify(result.alerts)));
+}
+
+function runCappedAlertReadSmoke() {
+  const alertOfKind = (alerts, kind) => alerts.find((alert) => alert.kind === kind);
+  const warningAlert = alertOfKind(cappedAlertCheckForSmoke(6000), "budget_utilization");
+  assert(warningAlert, "6,000 events of $1 must warn about a $7,000 monthly cap");
+  assert.equal(warningAlert.severity, "warning");
+  assert.equal(warningAlert.percent, 85.71);
+  const criticalAlerts = cappedAlertCheckForSmoke(8000);
+  assert.equal(alertOfKind(criticalAlerts, "budget_utilization").severity, "critical");
+  // 5,000 events reach back 17 days, past the spike baseline, so nothing is missing from it.
+  assert.equal(alertOfKind(criticalAlerts, "usage_events_incomplete"), undefined);
+  const lowCap = { REVIEWBOT_ALERTS_MAX_EVENTS: "1000" };
+  const incompleteAlert = alertOfKind(cappedAlertCheckForSmoke(1001, lowCap), "usage_events_incomplete");
+  assert.equal(incompleteAlert.eventsRead, 1000);
+  assert.equal(
+    alertOfKind(cappedAlertCheckForSmoke(1000, lowCap), "usage_events_incomplete"),
+    undefined
+  );
 }
 
 async function runGlmSwarmRunnerSmoke() {

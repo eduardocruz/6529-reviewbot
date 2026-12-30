@@ -10,9 +10,9 @@ const DEFAULT_MAX_ALERTS = 50;
 const DEFAULT_SPIKE_DIMENSIONS = ["global", "repo", "requestor", "provider", "model", "review_kind"];
 
 const BUDGET_PERIODS = [
-  { name: "daily", capKey: "dailyBudgetUsd", start: startOfUtcDay },
-  { name: "weekly", capKey: "weeklyBudgetUsd", start: startOfUtcWeek },
-  { name: "monthly", capKey: "monthlyBudgetUsd", start: startOfUtcMonth },
+  { name: "daily", capKey: "dailyBudgetUsd", spendKey: "dailyUsd", start: startOfUtcDay },
+  { name: "weekly", capKey: "weeklyBudgetUsd", spendKey: "weeklyUsd", start: startOfUtcWeek },
+  { name: "monthly", capKey: "monthlyBudgetUsd", spendKey: "monthlyUsd", start: startOfUtcMonth },
 ];
 
 function spendAlertPolicyFromEnv(env = process.env) {
@@ -77,7 +77,38 @@ function evaluateSpendAlerts(input = {}) {
     ...budgetUtilizationAlerts(events, budgetPolicies, now, policy),
     ...spendSpikeAlerts(events, now, policy),
   ];
-  return alerts.sort(compareAlerts).slice(0, policy.maxAlerts);
+  return [
+    ...incompleteEventsAlerts(events, Boolean(input.eventsTruncated), now, policy),
+    ...alerts.sort(compareAlerts),
+  ].slice(0, policy.maxAlerts);
+}
+
+// Events are read newest first, so a capped read loses the oldest ones. That matters only when it
+// reaches into the spike window or its baseline; budget alerts use totals from the database.
+function incompleteEventsAlerts(events, truncated, now, policy) {
+  if (!truncated) {
+    return [];
+  }
+  const { baselineStart } = spikeRange(now, policy);
+  const oldest = events.reduce(
+    (date, event) => (event.createdAtDate < date ? event.createdAtDate : date),
+    now
+  );
+  if (oldest <= baselineStart) {
+    return [];
+  }
+  return [
+    {
+      id: `usage_events_incomplete:global:*:${dateKey(now)}`,
+      kind: "usage_events_incomplete",
+      severity: "warning",
+      title: "Warning spend spike check is incomplete",
+      message: `The spend spike check read only the newest ${events.length} usage events, back to ${oldest.toISOString()}, but needs them back to ${baselineStart.toISOString()}. Spikes can be missed or reported wrongly. Raise REVIEWBOT_ALERTS_MAX_EVENTS. Budget alerts are not affected.`,
+      scopeType: "global",
+      scopeValue: "*",
+      eventsRead: events.length,
+    },
+  ];
 }
 
 function budgetUtilizationAlerts(events, budgetPolicies, now, policy) {
@@ -90,10 +121,12 @@ function budgetUtilizationAlerts(events, budgetPolicies, now, policy) {
       }
       const periodStart = period.start(now);
       const currentCostUsd = roundUsd(
-        events
-          .filter((event) => event.createdAtDate >= periodStart && event.createdAtDate <= now)
-          .filter((event) => eventMatchesScope(event, budget.scopeType, budget.scopeValue))
-          .reduce((total, event) => total + event.costUsd, 0)
+        budget.currentSpend
+          ? budget.currentSpend[period.spendKey]
+          : events
+              .filter((event) => event.createdAtDate >= periodStart && event.createdAtDate <= now)
+              .filter((event) => eventMatchesScope(event, budget.scopeType, budget.scopeValue))
+              .reduce((total, event) => total + event.costUsd, 0)
       );
       const percent = capUsd > 0 ? roundPercent((currentCostUsd / capUsd) * 100) : 0;
       if (percent < policy.budgetWarningPercent) {
@@ -122,10 +155,7 @@ function budgetUtilizationAlerts(events, budgetPolicies, now, policy) {
 
 function spendSpikeAlerts(events, now, policy) {
   const alerts = [];
-  const windowMs = policy.spikeWindowHours * 60 * 60 * 1000;
-  const nowMs = now.getTime();
-  const currentStart = new Date(nowMs - windowMs);
-  const baselineStart = new Date(currentStart.getTime() - policy.spikeBaselineDays * 24 * 60 * 60 * 1000);
+  const { windowMs, currentStart, baselineStart } = spikeRange(now, policy);
   const baselineWindows = Math.max(1, Math.floor((currentStart.getTime() - baselineStart.getTime()) / windowMs));
   const dimensions = policy.spikeDimensions.length ? policy.spikeDimensions : DEFAULT_SPIKE_DIMENSIONS;
 
@@ -180,6 +210,15 @@ function spendSpikeAlerts(events, now, policy) {
   }
 
   return alerts;
+}
+
+function spikeRange(now, policy) {
+  const windowMs = policy.spikeWindowHours * 60 * 60 * 1000;
+  const currentStart = new Date(now.getTime() - windowMs);
+  const baselineStart = new Date(
+    currentStart.getTime() - policy.spikeBaselineDays * 24 * 60 * 60 * 1000
+  );
+  return { windowMs, currentStart, baselineStart };
 }
 
 function groupSpend(events, dimension) {
@@ -272,6 +311,7 @@ function normalizeBudgetPolicy(policy = {}) {
     weeklyBudgetUsd: nullableNumber(policy.weeklyBudgetUsd ?? policy.weekly_budget_usd),
     monthlyBudgetUsd: nullableNumber(policy.monthlyBudgetUsd ?? policy.monthly_budget_usd),
     enabled: policy.enabled !== false,
+    currentSpend: policy.currentSpend || null,
   };
 }
 

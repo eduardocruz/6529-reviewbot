@@ -117,6 +117,11 @@ REVIEWBOT_ALERTS_LOOKBACK_DAYS=35
 REVIEWBOT_ALERTS_MAX_EVENTS=5000
 ```
 
+Budget alerts use totals added up by the database, so these bounds do not limit
+them. Spend-spike alerts read the newest events up to
+`REVIEWBOT_ALERTS_MAX_EVENTS`. When that cap cuts into the spike window or its
+baseline, the check sends a `usage_events_incomplete` warning; raise the cap.
+
 The runner also needs the same read-only Aurora Data API settings used by the
 usage API:
 
@@ -185,7 +190,8 @@ runbook.
 Each alert has:
 
 - `kind`: `budget_utilization`, `spend_spike`, `job_failure`, or
-  `stale_run_claim`;
+  `stale_run_claim`, plus `usage_events_incomplete` when the event cap cuts into
+  the spend-spike check;
 - `severity`: `warning` or `critical`;
 - `scopeType` and `scopeValue`;
 - current spend and the relevant threshold;

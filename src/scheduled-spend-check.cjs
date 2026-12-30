@@ -1,6 +1,6 @@
 "use strict";
 
-const { readEnabledBudgetPolicies } = require("./budget-ledger.cjs");
+const { readBudgetPolicyStatus } = require("./budget-ledger.cjs");
 const { alertNotifierSettingsFromEnv, sanitizeAlerts, sendAlerts } = require("./alert-notifier.cjs");
 const {
   ACTIVE_CLAIM_STATUSES,
@@ -54,17 +54,15 @@ async function runScheduledSpendCheck(options = {}) {
   }
 
   const range = alertRange(now, settings.lookbackDays);
-  const events =
-    options.events ||
-    readUsageEvents(settings.ledgerSettings, {
-      range,
-      visibility: "admin",
-      apiSettings: settings.apiSettings,
-    });
-  const budgetPolicies = options.budgetPolicies || readEnabledBudgetPolicies(settings.ledgerSettings);
+  const { events, truncated: eventsTruncated } = options.events
+    ? { events: options.events, truncated: false }
+    : readAlertUsageEvents(settings, range);
+  // The database adds up budget spend, so the event cap cannot hide any of it.
+  const budgetPolicies = options.budgetPolicies || readBudgetPolicyStatus(settings.ledgerSettings);
   const alerts = sanitizeAlerts([
     ...evaluateSpendAlerts({
       events,
+      eventsTruncated,
       budgetPolicies,
       now,
       policy: settings.alertPolicy,
@@ -89,6 +87,17 @@ async function runScheduledSpendCheck(options = {}) {
     alerts,
     notification,
   };
+}
+
+function readAlertUsageEvents(settings, range) {
+  const maxEvents = settings.apiSettings.maxEvents;
+  // One row past the cap shows whether the ledger holds more than the check may read.
+  const events = readUsageEvents(settings.ledgerSettings, {
+    range,
+    visibility: "admin",
+    apiSettings: { ...settings.apiSettings, maxEvents: maxEvents + 1 },
+  });
+  return { events: events.slice(0, maxEvents), truncated: events.length > maxEvents };
 }
 
 function readAndEvaluateJobHealthAlerts(settings, options, now) {

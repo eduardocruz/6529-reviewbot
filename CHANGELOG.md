@@ -8,6 +8,11 @@ stabilized.
 
 ## Unreleased
 
+- Fixed budget alerts that counted only the newest 5,000 usage events
+  ([#458](https://github.com/6529-Collections/6529-reviewbot/issues/458)). The
+  scheduled check now takes each budget's spend from the database. A new
+  `usage_events_incomplete` warning says when `REVIEWBOT_ALERTS_MAX_EVENTS` cuts
+  into the events the spend-spike check needs.
 - Adopted the [Apache License, Version 2.0](LICENSE) and kept the
   [original MIT notice](licenses/MIT.txt) for material published under MIT.
 - Set `enabled: false` in this repository's `.github/6529bot.yml`, so only
