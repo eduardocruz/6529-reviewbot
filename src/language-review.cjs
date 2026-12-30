@@ -14,6 +14,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { redactSensitiveText, safeErrorLine } = require("./diagnostics.cjs");
+const { publishThenRecord } = require("./publish-then-record.cjs");
 const reviewBot = require("./review-bot.cjs");
 const { LANGUAGE_REVIEW_LANE } = require("./review-job.cjs");
 const {
@@ -318,12 +319,15 @@ async function runLanguageReview(options = {}) {
   };
 
   if (batches.every((batch) => batch.error)) {
-    await publishThenRecord(deps, () =>
-      postNotice(base, {
-        reason: "every_call_failed",
-        lines: [`Every model call failed, so nothing was graded. The first error: ${batches[0].error}.`],
-      })
-    , () => recordPassUsage({ everyCallFailed: true }));
+    await publishThenRecord(
+      () =>
+        postNotice(base, {
+          reason: "every_call_failed",
+          lines: [`Every model call failed, so nothing was graded. The first error: ${batches[0].error}.`],
+        }),
+      () => recordPassUsage({ everyCallFailed: true }),
+      deps.warn
+    );
     throw new Error(`Every language judge call failed; first error: ${batches[0].error}`);
   }
 
@@ -334,7 +338,6 @@ async function runLanguageReview(options = {}) {
   }
 
   await publishThenRecord(
-    deps,
     () => {
       const beforeCount = deps.countMarker(deps.getPrComments(settings), marker, settings);
       deps.postComment(settings, comment);
@@ -345,7 +348,8 @@ async function runLanguageReview(options = {}) {
         );
       }
     },
-    () => recordPassUsage()
+    () => recordPassUsage(),
+    deps.warn
   );
   deps.log(`posted language review for ${shortSha}`);
   return { comment, batches, outcome };
@@ -404,27 +408,6 @@ function readSettings(args = {}, env = process.env) {
     ),
     writerTimeoutMs: DEFAULTS.writerTimeoutMs,
   };
-}
-
-// Publishes, then records usage even when publishing failed; the publishing error wins.
-async function publishThenRecord(deps, publish, record) {
-  let publishError = null;
-  try {
-    await publish();
-  } catch (error) {
-    publishError = error;
-  }
-  try {
-    record();
-  } catch (error) {
-    if (!publishError) {
-      throw error;
-    }
-    deps.warn(`usage ledger write failed after a publishing error: ${errorText(error)}`);
-  }
-  if (publishError) {
-    throw publishError;
-  }
 }
 
 function getPrHeadSha(settings) {

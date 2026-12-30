@@ -19,6 +19,7 @@ const {
   readCurrentModelPrice,
 } = require("./model-prices.cjs");
 const { redactSensitiveText, safeErrorLine } = require("./diagnostics.cjs");
+const { publishThenRecord } = require("./publish-then-record.cjs");
 const {
   DRAFT_PR_MODES,
   draftPrModeCapabilities,
@@ -425,56 +426,60 @@ async function main(forcedKind) {
     return;
   }
 
-  const providerResult = requireProviderReviewText(
-    settings.dryRun
-      ? {
-          text: dryRunBody(config, settings, changedFiles, changedLineCount),
-          usage: emptyUsage(),
-        }
-      : await callProvider(settings, finalPrompt),
-    settings
-  );
-  const commentBody = buildComment({
-    kind,
-    config,
-    settings,
-    pr,
-    headSha,
-    shortSha,
-    changedFiles,
-    changedLineCount,
-    modelBody: providerResult.text,
-  });
+  const providerResult = settings.dryRun
+    ? {
+        text: dryRunBody(config, settings, changedFiles, changedLineCount),
+        usage: emptyUsage(),
+      }
+    : await callProvider(settings, finalPrompt);
+  const buildReviewComment = () =>
+    buildComment({
+      kind,
+      config,
+      settings,
+      pr,
+      headSha,
+      shortSha,
+      changedFiles,
+      changedLineCount,
+      modelBody: requireProviderReviewText(providerResult, settings).text,
+    });
 
   if (settings.dryRun || settings.printComment) {
-    process.stdout.write(`${commentBody}\n`);
+    process.stdout.write(`${buildReviewComment()}\n`);
     return;
   }
 
-  const markerCountBefore = countMarker(commentsBefore, commentMarker(kind, settings, shortSha), settings);
-  postComment(settings, commentBody);
-  const commentsAfter = getPrComments(settings);
-  const markerCountAfter = countMarker(commentsAfter, commentMarker(kind, settings, shortSha), settings);
-  if (markerCountAfter !== markerCountBefore + 1) {
-    throw new Error(
-      `Expected exactly one new ${config.label} marker, but count changed from ${markerCountBefore} to ${markerCountAfter}.`
-    );
-  }
-
-  recordUsage(settings, {
-    pr,
-    headSha,
-    kind,
-    usage: providerResult.usage || emptyUsage(),
-    requestId: providerResult.requestId,
-    providerResponseId: providerResult.providerResponseId,
-    actualCostUsd: providerResult.actualCostUsd,
-    metadata: {
-      changedFiles: changedFiles.length,
-      changedLines: changedLineCount,
-      marker: commentMarker(kind, settings, shortSha),
+  const marker = commentMarker(kind, settings, shortSha);
+  await publishThenRecord(
+    () => {
+      const commentBody = buildReviewComment();
+      const markerCountBefore = countMarker(commentsBefore, marker, settings);
+      postComment(settings, commentBody);
+      const markerCountAfter = countMarker(getPrComments(settings), marker, settings);
+      if (markerCountAfter !== markerCountBefore + 1) {
+        throw new Error(
+          `Expected exactly one new ${config.label} marker, but count changed from ${markerCountBefore} to ${markerCountAfter}.`
+        );
+      }
     },
-  });
+    () =>
+      recordUsage(settings, {
+        pr,
+        headSha,
+        kind,
+        usage: providerResult.usage || emptyUsage(),
+        requestId: providerResult.requestId,
+        providerResponseId: providerResult.providerResponseId,
+        actualCostUsd: providerResult.actualCostUsd,
+        metadata: {
+          changedFiles: changedFiles.length,
+          changedLines: changedLineCount,
+          marker,
+        },
+      }),
+    warn
+  );
 
   log(`posted ${config.label} for ${shortSha}`);
 }
@@ -1559,6 +1564,9 @@ async function callProvider(settings, prompt) {
 }
 
 function requireProviderReviewText(providerResult, settings) {
+  if (providerResult?.error) {
+    throw new Error(providerResult.error);
+  }
   const text = String(providerResult?.text || "").trim();
   if (!text) {
     throw new Error(
@@ -1669,15 +1677,16 @@ async function callOpenAI(settings, prompt) {
     },
     settings.providerTimeoutMs
   );
-  if (response.status === "incomplete") {
-    throw new Error(
-      `OpenAI response incomplete: ${providerErrorSummary({
-        error: response.incomplete_details || { status: "incomplete" },
-      })}`
-    );
-  }
+  // An incomplete answer is still billed, so its usage goes back to the caller with the error.
+  const error =
+    response.status === "incomplete"
+      ? `OpenAI response incomplete: ${providerErrorSummary({
+          error: response.incomplete_details || { status: "incomplete" },
+        })}`
+      : "";
   return {
     text: extractOpenAIText(response).trim(),
+    error,
     usage: normalizeOpenAIUsage(response.usage),
     providerResponseId: response.id,
   };

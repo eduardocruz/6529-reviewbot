@@ -5,6 +5,7 @@ const path = require("path");
 const sharp = require("sharp");
 const { safeErrorLine } = require("./diagnostics.cjs");
 const { defaultModelForProvider } = require("./model-catalog.cjs");
+const { publishThenRecord } = require("./publish-then-record.cjs");
 const {
   REVIEW_KIND_CONFIGS,
   buildComment,
@@ -57,41 +58,38 @@ async function main() {
     const headSha = settings.headSha || artifacts.plan.headRef || "";
     const shortSha = shortHeadSha(headSha);
     const changedFiles = artifacts.plan.changedFiles || [];
-    const visualReview = await maybeRunVisualReview(settings, artifacts, pr);
-    const modelBody = buildVisibleBody(settings, artifacts, visualReview);
-    const commentBody = buildComment({
-      kind: RESPONSIVENESS_REVIEW_KIND,
-      config: REVIEW_KIND_CONFIGS[RESPONSIVENESS_REVIEW_KIND],
-      settings,
-      pr,
-      headSha,
-      shortSha,
-      changedFiles,
-      changedLineCount: 0,
-      modelBody,
-    });
+    const marker = commentMarker(RESPONSIVENESS_REVIEW_KIND, settings, shortSha);
+    let visualReview = { enabled: settings.visualReview.enabled };
+    await publishThenRecord(
+      async () => {
+        visualReview = await maybeRunVisualReview(settings, artifacts, pr, {
+          onProviderCall: (call) => {
+            visualReview = call;
+          },
+        });
+        const commentBody = buildComment({
+          kind: RESPONSIVENESS_REVIEW_KIND,
+          config: REVIEW_KIND_CONFIGS[RESPONSIVENESS_REVIEW_KIND],
+          settings,
+          pr,
+          headSha,
+          shortSha,
+          changedFiles,
+          changedLineCount: 0,
+          modelBody: buildVisibleBody(settings, artifacts, visualReview),
+        });
 
-    if (settings.dryRun || settings.printComment) {
-      process.stdout.write(`${commentBody}\n`);
-    } else {
-      postComment(settings, commentBody);
-    }
-
-    recordUsage(settings, {
-      pr,
-      headSha,
-      changedFiles,
-      artifacts,
-      visualReview,
-      marker: commentMarker(RESPONSIVENESS_REVIEW_KIND, settings, shortSha),
-    });
-    recordVisualUsage(settings, {
-      pr,
-      headSha,
-      changedFiles,
-      artifacts,
-      visualReview,
-    });
+        if (settings.dryRun || settings.printComment) {
+          process.stdout.write(`${commentBody}\n`);
+        } else {
+          postComment(settings, commentBody);
+        }
+      },
+      () => {
+        recordUsage(settings, { pr, headSha, changedFiles, artifacts, visualReview, marker });
+        recordVisualUsage(settings, { pr, headSha, changedFiles, artifacts, visualReview });
+      }
+    );
     updateRunStatus(settings, job, "completed", {
       worker: "responsiveness-review",
       verdict: artifacts.verdict,
@@ -100,7 +98,7 @@ async function main() {
       failures: artifacts.metrics.failures,
       warnings: artifacts.metrics.warnings,
       visualReview: publicVisualReviewStatus(visualReview),
-      marker: commentMarker(RESPONSIVENESS_REVIEW_KIND, settings, shortSha),
+      marker,
     });
   } catch (error) {
     updateRunStatus(settings, job, "failed", {
@@ -429,7 +427,7 @@ function deterministicVisibleBody(settings, artifacts) {
   return lines.join("\n");
 }
 
-async function maybeRunVisualReview(settings, artifacts, pr) {
+async function maybeRunVisualReview(settings, artifacts, pr, options = {}) {
   if (!settings.visualReview.enabled) {
     return { enabled: false };
   }
@@ -443,6 +441,7 @@ async function maybeRunVisualReview(settings, artifacts, pr) {
       reason: `The responsiveness runner stopped early: ${abortReason}`,
     };
   }
+  let completedCall = null;
   try {
     const images = await collectVisualImages(settings, artifacts);
     if (images.length === 0) {
@@ -461,10 +460,19 @@ async function maybeRunVisualReview(settings, artifacts, pr) {
       providerTimeoutMs: settings.visualReview.providerTimeoutMs,
       temperature: 0,
     };
-    const providerResult = requireProviderReviewText(
-      await callAnthropic(providerSettings, prompt),
-      providerSettings
-    );
+    const providerResponse = await callAnthropic(providerSettings, prompt);
+    // The call is paid for from here on, even when its text cannot be used.
+    completedCall = {
+      enabled: true,
+      provider: providerSettings.provider,
+      model: providerSettings.model,
+      usage: providerResponse.usage,
+      providerResponseId: providerResponse.providerResponseId,
+      actualCostUsd: providerResponse.actualCostUsd,
+      images,
+    };
+    options.onProviderCall?.(completedCall);
+    const providerResult = requireProviderReviewText(providerResponse, providerSettings);
     writeText(path.join(settings.workspace, "visual-review.md"), providerResult.text);
     writeJson(path.join(settings.workspace, "visual-review.json"), {
       ok: true,
@@ -475,16 +483,7 @@ async function maybeRunVisualReview(settings, artifacts, pr) {
       images: images.map(publicVisualImage),
       generatedAt: new Date().toISOString(),
     });
-    return {
-      enabled: true,
-      provider: providerSettings.provider,
-      model: providerSettings.model,
-      text: providerResult.text,
-      usage: providerResult.usage,
-      providerResponseId: providerResult.providerResponseId,
-      actualCostUsd: providerResult.actualCostUsd,
-      images,
-    };
+    return { ...completedCall, text: providerResult.text };
   } catch (error) {
     const safe = safeErrorLine(error);
     writeJson(path.join(settings.workspace, "visual-review.json"), {
@@ -498,6 +497,7 @@ async function maybeRunVisualReview(settings, artifacts, pr) {
     console.warn(`responsiveness visual review failed: ${safe}`);
     return {
       enabled: true,
+      ...completedCall,
       error: safe,
     };
   }

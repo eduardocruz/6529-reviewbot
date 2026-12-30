@@ -7502,6 +7502,7 @@ appServer.handleGitHubWebhook({
   const manifestConversionSummary = await runManifestConversionSmoke();
   assert.equal(manifestConversionSummary.credentials.webhookSecret, "set");
   await runGlmSwarmRunnerSmoke();
+  runFailedReviewCostSmoke();
   const githubActorContext = await githubActorContextPromise;
   assert.equal(githubActorContext.login, "maintainer");
   assert.equal(githubActorContext.permission, "write");
@@ -10055,6 +10056,7 @@ async function runGlmSwarmRunnerSmoke() {
     /no remaining reviewer output to synthesize/
   );
   assert.equal(allEmpty.state.postedComment, "");
+  assert.equal(allEmpty.state.usage.actualCostUsd, 0.002);
 
   const emptySynthesis = glmSwarmRunnerOptions(async (_settings, _prompt, options = {}) => {
     if (options.role === "reviewer") {
@@ -10077,6 +10079,8 @@ async function runGlmSwarmRunnerSmoke() {
     /GLM swarm internal call 'synthesis' returned empty output/
   );
   assert.equal(emptySynthesis.state.postedComment, "");
+  assert.equal(emptySynthesis.state.usage.actualCostUsd, 0.003);
+  assert.equal(emptySynthesis.state.usage.providerResponseId, "or-synthesis-empty");
 
   const providerFailure = glmSwarmRunnerOptions(async () => {
     throw new Error("provider auth failed");
@@ -10086,6 +10090,218 @@ async function runGlmSwarmRunnerSmoke() {
     /provider auth failed/
   );
   assert.equal(providerFailure.state.postedComment, "");
+  assert.equal(providerFailure.state.usage, null);
+
+  const paidCall = async () => ({
+    text: "**Verdict**: Advisory only",
+    usage: reviewBot.emptyUsage(),
+    providerResponseId: "or-paid",
+    actualCostUsd: 0.5,
+  });
+  const postFailure = glmSwarmRunnerOptions(paidCall);
+  postFailure.options.postComment = () => {
+    throw new Error("HTTP 502");
+  };
+  await assert.rejects(() => glmSwarmReview.runGlmSwarmReview(postFailure.options), /HTTP 502/);
+  assert.equal(postFailure.state.usage.actualCostUsd, 1.5);
+
+  // The publishing error is the one to report when the ledger write fails too.
+  postFailure.options.recordUsage = () => {
+    throw new Error("ledger down");
+  };
+  await assert.rejects(() => glmSwarmReview.runGlmSwarmReview(postFailure.options), /HTTP 502/);
+  assert(postFailure.state.warnings.some((message) => message.includes("ledger down")));
+
+  const lateFailure = glmSwarmRunnerOptions(async (_settings, _prompt, options = {}) => {
+    if (options.role === "synthesis") {
+      throw new Error("provider timed out");
+    }
+    return paidCall();
+  });
+  await assert.rejects(
+    () => glmSwarmReview.runGlmSwarmReview(lateFailure.options),
+    /provider timed out/
+  );
+  assert.equal(lateFailure.state.usage.actualCostUsd, 1);
+}
+
+// Runs the real review commands in a child process with GitHub, the provider and the AWS CLI
+// replaced, and returns the exit status and the usage rows it tried to write.
+function runPaidReviewForSmoke(script, options = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "6529-paid-review-smoke-"));
+  try {
+    const rowsPath = path.join(dir, "rows.jsonl");
+    fs.writeFileSync(rowsPath, "", "utf8");
+    const preloadPath = path.join(dir, "preload.cjs");
+    fs.writeFileSync(preloadPath, `(${paidReviewPreload.toString()})();\n`, "utf8");
+    options.prepare?.(dir);
+    const result = childProcess.spawnSync(
+      process.execPath,
+      ["--require", preloadPath, path.resolve(__dirname, "..", script)],
+      {
+        cwd: dir,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot || "",
+          SMOKE_ROWS_PATH: rowsPath,
+          SMOKE_REVIEW_TEXT: options.text ?? "No findings.",
+          SMOKE_POST_FAILS: options.postFails ? "true" : "",
+          GH_REPO: "6529-Collections/example",
+          PR_NUMBER: "7",
+          PR_HEAD_SHA: "abcdef1234567890abcdef1234567890abcdef12",
+          ANTHROPIC_API_KEY: "test-key",
+          OPENROUTER_API_KEY: "test-key",
+          OPENAI_API_KEY: "test-key",
+          REVIEW_USAGE_ENABLED: "true",
+          REVIEW_USAGE_AWS_REGION: "us-east-1",
+          REVIEW_USAGE_DB_RESOURCE_ARN: "resource",
+          REVIEW_USAGE_DB_SECRET_ARN: "secret",
+          REVIEW_USAGE_DB_NAME: "reviewbot",
+          REVIEWBOT_DATA_API_CLIENT: "aws-cli",
+          ...options.env,
+        },
+      }
+    );
+    return {
+      status: result.status,
+      stderr: result.stderr,
+      rows: fs.readFileSync(rowsPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)),
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function paidReviewPreload() {
+  const childProcess = require("child_process");
+  const fs = require("fs");
+  const comments = [];
+  const diff = "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-a\n+b\n";
+  const realExecFileSync = childProcess.execFileSync;
+  childProcess.execFileSync = (file, args, options) => {
+    const line = args.join(" ");
+    if (file === "gh" && line.includes("--method POST")) {
+      if (process.env.SMOKE_POST_FAILS) {
+        throw new Error("gh: HTTP 502");
+      }
+      const bodyPath = args.find((arg) => arg.startsWith("body=@")).slice(6);
+      comments.push({ user: { login: "6529bot[bot]" }, body: fs.readFileSync(bodyPath, "utf8") });
+      return "";
+    }
+    if (file === "gh" && line.startsWith("pr diff")) {
+      return line.includes("--name-only") ? "a.js\n" : diff;
+    }
+    if (file === "gh" && line.startsWith("pr view")) {
+      return JSON.stringify({ number: 7, title: "t", author: { login: "dev" } });
+    }
+    if (file === "gh") {
+      return JSON.stringify(line.includes("/issues/") ? [comments] : []);
+    }
+    if (file === "aws") {
+      const input = args[args.length - 1].slice("file://".length);
+      const payload = JSON.parse(fs.readFileSync(input, "utf8"));
+      if (payload.sql.includes("insert into")) {
+        const row = {};
+        for (const { name, value } of payload.parameters) {
+          row[name] = value.isNull ? null : Object.values(value)[0];
+        }
+        fs.appendFileSync(process.env.SMOKE_ROWS_PATH, `${JSON.stringify(row)}\n`);
+      }
+      return JSON.stringify({ records: [] });
+    }
+    return realExecFileSync(file, args, options);
+  };
+  globalThis.fetch = async (url) => {
+    const text = process.env.SMOKE_REVIEW_TEXT;
+    if (String(url).includes("api.openai.com")) {
+      const body = {
+        id: "call-1",
+        status: "incomplete",
+        incomplete_details: { reason: "max_output_tokens" },
+        output: [{ type: "message", content: [{ type: "output_text", text }] }],
+        usage: { input_tokens: 1000, output_tokens: 4000 },
+      };
+      return new Response(JSON.stringify(body), { status: 200 });
+    }
+    const body = String(url).includes("anthropic")
+      ? { id: "call-1", content: [{ type: "text", text }], usage: { input_tokens: 1000, output_tokens: 10 } }
+      : {
+          id: "call-1",
+          choices: [{ message: { content: text } }],
+          usage: { prompt_tokens: 1000, completion_tokens: 10, cost: 0.5 },
+        };
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+}
+
+function runFailedReviewCostSmoke() {
+  const general = (options) =>
+    runPaidReviewForSmoke("src/review-bot.cjs", {
+      ...options,
+      env: {
+        REVIEW_KIND: "general",
+        REVIEW_PROVIDER: "openrouter",
+        REVIEW_MODEL: "z-ai/glm-5.2",
+        ...options.env,
+      },
+    });
+  const incomplete = general({ env: { REVIEW_PROVIDER: "openai", REVIEW_MODEL: "gpt-5.5" } });
+  assert.equal(incomplete.status, 1, incomplete.stderr);
+  assert.match(incomplete.stderr, /OpenAI response incomplete/);
+  assert.equal(incomplete.rows.length, 1);
+  assert.equal(incomplete.rows[0].output_tokens, 4000);
+  for (const [options, status, error] of [
+    [{}, 0, /^$/],
+    [{ text: "" }, 1, /returned empty review output/],
+    [{ postFails: true }, 1, /HTTP 502/],
+  ]) {
+    const result = general(options);
+    assert.equal(result.status, status, result.stderr);
+    assert.match(result.stderr, error);
+    assert.equal(result.rows.length, 1);
+    assert.equal(Number(result.rows[0].actual_cost_usd), 0.5);
+    assert.equal(result.rows[0].provider_response_id, "call-1");
+  }
+
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    "base64"
+  );
+  const responsiveness = (options) =>
+    runPaidReviewForSmoke("src/responsiveness-review.cjs", {
+      ...options,
+      env: { REVIEWBOT_RESPONSIVENESS_AI_ENABLED: "true", ...options.env },
+      prepare: (dir) => {
+        const workspace = path.join(dir, ".reviewbot-responsiveness");
+        fs.mkdirSync(path.join(workspace, "screenshots"), { recursive: true });
+        fs.writeFileSync(path.join(workspace, "screenshots", "home.png"), png);
+        fs.writeFileSync(path.join(workspace, "summary.md"), "Status: pass\n", "utf8");
+        fs.writeFileSync(path.join(workspace, "exit-code.txt"), "0\n", "utf8");
+        fs.writeFileSync(
+          path.join(workspace, "screenshots.json"),
+          JSON.stringify({
+            screenshots: [{ path: "screenshots/home.png", route: "/", context: "mobile" }],
+          }),
+          "utf8"
+        );
+      },
+    });
+  for (const [options, status] of [
+    [{}, 0],
+    [{ postFails: true }, 1],
+    [{ text: "" }, 0],
+    [{ text: "", env: { REVIEWBOT_RESPONSIVENESS_AI_FAIL_CLOSED: "true" } }, 1],
+  ]) {
+    const result = responsiveness(options);
+    assert.equal(result.status, status, result.stderr);
+    assert.deepEqual(
+      result.rows.map((row) => row.review_kind),
+      ["responsiveness", "responsiveness_visual"],
+      result.stderr
+    );
+    assert.equal(result.rows[1].input_tokens, 1000);
+  }
 }
 
 function glmSwarmRunnerOptions(callModel) {

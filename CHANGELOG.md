@@ -8,6 +8,12 @@ stabilized.
 
 ## Unreleased
 
+- Fixed provider costs that were never recorded when a review failed after its
+  model calls
+  ([#459](https://github.com/6529-Collections/6529-reviewbot/issues/459)). The
+  generic, `glm-swarm` and `responsiveness` runners now write the usage row for
+  every completed call before they report an empty or cut-off answer or a failed
+  comment.
 - Adopted the [Apache License, Version 2.0](LICENSE) and kept the
   [original MIT notice](licenses/MIT.txt) for material published under MIT.
 - Set `enabled: false` in this repository's `.github/6529bot.yml`, so only

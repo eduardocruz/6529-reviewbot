@@ -808,6 +808,9 @@ AWS_CLI_BIN=
 When `REVIEW_USAGE_FAIL_CLOSED=false`, a failed ledger write logs a warning but
 does not fail the PR review.
 
+A review that fails after a completed model call, because the answer is empty
+or cut off or the comment cannot be posted, still records what that call cost.
+
 `REVIEWBOT_DATA_API_CLIENT` supports `auto`, `aws-cli`, or `node`. `auto` uses
 the AWS CLI when it is present and falls back to the built-in signed HTTPS
 client when the binary is unavailable, such as in the production App Runner

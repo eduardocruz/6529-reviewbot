@@ -7,6 +7,7 @@ const os = require("os");
 const path = require("path");
 const { awsCliBin, shouldUseShellForAwsCli } = require("./data-api.cjs");
 const { safeErrorLine } = require("./diagnostics.cjs");
+const { publishThenRecord } = require("./publish-then-record.cjs");
 const reviewBot = require("./review-bot.cjs");
 
 const GLM_SWARM_REVIEW_KIND = "glm-swarm";
@@ -187,118 +188,144 @@ async function runGlmSwarmReview(options = {}) {
   const reviewerResults = [];
   const aggregate = emptyAggregateUsage();
   let costCapReached = false;
-  for (let index = 0; index < threads.length; index += 1) {
-    const thread = threads[index];
-    const prompt = reviewerPrompts[index];
-    const result = settings.dryRun
-      ? dryRunReviewerResult(thread)
-      : await deps.callModel(settings, prompt, {
-          maxOutputTokens: settings.reviewerMaxOutputTokens,
-          role: "reviewer",
-          thread,
-        });
-    const normalized = normalizeReviewerResult(result, prompt, thread);
-    if (normalized.degraded) {
-      deps.warn(
-        `GLM swarm reviewer '${thread.id}' returned empty output; continuing with partial advisory review.`
+  const marker = glmSwarmMarker(settings, shortSha);
+  let completedCalls = 0;
+  let synthesisResult;
+  let synthesisResponseId = "";
+  let rawRetention;
+  let comment;
+  const recordCompletedCall = (result) => {
+    completedCalls += 1;
+    accumulateUsage(aggregate, result || {});
+  };
+
+  const reviewAndPost = async () => {
+    for (let index = 0; index < threads.length; index += 1) {
+      const thread = threads[index];
+      const prompt = reviewerPrompts[index];
+      const result = settings.dryRun
+        ? dryRunReviewerResult(thread)
+        : await deps.callModel(settings, prompt, {
+            maxOutputTokens: settings.reviewerMaxOutputTokens,
+            role: "reviewer",
+            thread,
+          });
+      recordCompletedCall(result);
+      const normalized = normalizeReviewerResult(result, prompt, thread);
+      if (normalized.degraded) {
+        deps.warn(
+          `GLM swarm reviewer '${thread.id}' returned empty output; continuing with partial advisory review.`
+        );
+      }
+      reviewerResults.push(normalized);
+      if (costCapExceeded(settings, aggregate.actualCostUsd)) {
+        costCapReached = true;
+        break;
+      }
+    }
+
+    if (reviewerResults.length > 0 && reviewerResults.every((result) => result.degraded)) {
+      throw new Error(
+        "GLM swarm reviewer output unavailable for every internal reviewer thread; no remaining reviewer output to synthesize."
       );
     }
-    reviewerResults.push(normalized);
-    accumulateUsage(aggregate, normalized);
-    if (costCapExceeded(settings, aggregate.actualCostUsd)) {
-      costCapReached = true;
-      break;
+
+    const synthesisPrompt = buildSynthesisPrompt({
+      settings,
+      pr,
+      headSha,
+      changedFiles,
+      changedLineCount,
+      reviewerResults,
+      skippedThreads: threads.slice(reviewerResults.length),
+      costCapReached,
+    });
+
+    if (settings.dryRun || costCapReached) {
+      synthesisResult = dryRunSynthesisResult({ reviewerResults, costCapReached, prompt: synthesisPrompt });
+    } else {
+      const result = await deps.callModel(settings, synthesisPrompt, {
+        maxOutputTokens: settings.synthesisMaxOutputTokens,
+        role: "synthesis",
+      });
+      recordCompletedCall(result);
+      synthesisResponseId = result?.providerResponseId || "";
+      synthesisResult = normalizeInternalResult(result, synthesisPrompt, {
+        id: "synthesis",
+        label: "Synthesis",
+      });
     }
-  }
 
-  if (reviewerResults.length > 0 && reviewerResults.every((result) => result.degraded)) {
-    throw new Error(
-      "GLM swarm reviewer output unavailable for every internal reviewer thread; no remaining reviewer output to synthesize."
-    );
-  }
+    rawRetention = await deps.uploadRawOutputs(settings, {
+      pr,
+      headSha,
+      changedFiles,
+      changedLineCount,
+      reviewerPrompts,
+      reviewerResults,
+      synthesisPrompt,
+      synthesisResult,
+      aggregateUsage: aggregate,
+    });
 
-  const synthesisPrompt = buildSynthesisPrompt({
-    settings,
-    pr,
-    headSha,
-    changedFiles,
-    changedLineCount,
-    reviewerResults,
-    skippedThreads: threads.slice(reviewerResults.length),
-    costCapReached,
-  });
+    comment = buildGlmSwarmComment({
+      settings,
+      pr,
+      headSha,
+      shortSha,
+      changedFiles,
+      changedLineCount,
+      reviewerResults,
+      synthesisResult,
+      rawRetention,
+      aggregate,
+      costCapReached,
+    });
 
-  const synthesisResult =
-    settings.dryRun || costCapReached
-      ? dryRunSynthesisResult({ reviewerResults, costCapReached, prompt: synthesisPrompt })
-      : normalizeInternalResult(
-          await deps.callModel(settings, synthesisPrompt, {
-            maxOutputTokens: settings.synthesisMaxOutputTokens,
-            role: "synthesis",
-          }),
-          synthesisPrompt,
-          { id: "synthesis", label: "Synthesis" }
-        );
-  accumulateUsage(aggregate, synthesisResult);
+    if (settings.dryRun || settings.printComment) {
+      process.stdout.write(`${comment}\n`);
+      return;
+    }
 
-  const rawRetention = await deps.uploadRawOutputs(settings, {
-    pr,
-    headSha,
-    changedFiles,
-    changedLineCount,
-    reviewerPrompts,
-    reviewerResults,
-    synthesisPrompt,
-    synthesisResult,
-    aggregateUsage: aggregate,
-  });
+    const beforeCount = deps.countMarker(commentsBefore, marker, settings);
+    deps.postComment(settings, comment);
+    const afterCount = deps.countMarker(deps.getPrComments(settings), marker, settings);
+    if (afterCount !== beforeCount + 1) {
+      throw new Error(
+        `Expected exactly one new GLM swarm marker, but count changed from ${beforeCount} to ${afterCount}.`
+      );
+    }
+  };
 
-  const comment = buildGlmSwarmComment({
-    settings,
-    pr,
-    headSha,
-    shortSha,
-    changedFiles,
-    changedLineCount,
-    reviewerResults,
-    synthesisResult,
-    rawRetention,
-    aggregate,
-    costCapReached,
-  });
-
+  await publishThenRecord(
+    reviewAndPost,
+    () => {
+      if (settings.dryRun || settings.printComment || completedCalls === 0) {
+        return;
+      }
+      deps.recordUsage(settings, {
+        pr,
+        headSha,
+        kind: GLM_SWARM_REVIEW_KIND,
+        usage: aggregate.usage,
+        providerResponseId: synthesisResponseId,
+        actualCostUsd: aggregate.actualCostUsd,
+        metadata: {
+          advisory: true,
+          marker,
+          promptVersion: GLM_SWARM_PROMPT_VERSION,
+          reviewerThreads: reviewerResults.map((item) => item.thread.id),
+          degradedReviewerThreads: degradedReviewerThreads(reviewerResults),
+          rawOutputRetention: publicRawRetentionSummary(rawRetention),
+          costCapReached,
+        },
+      });
+    },
+    deps.warn
+  );
   if (settings.dryRun || settings.printComment) {
-    process.stdout.write(`${comment}\n`);
     return { comment, reviewerResults, synthesisResult, rawRetention, aggregate };
   }
-
-  const marker = glmSwarmMarker(settings, shortSha);
-  const beforeCount = deps.countMarker(commentsBefore, marker, settings);
-  deps.postComment(settings, comment);
-  const afterCount = deps.countMarker(deps.getPrComments(settings), marker, settings);
-  if (afterCount !== beforeCount + 1) {
-    throw new Error(
-      `Expected exactly one new GLM swarm marker, but count changed from ${beforeCount} to ${afterCount}.`
-    );
-  }
-
-  deps.recordUsage(settings, {
-    pr,
-    headSha,
-    kind: GLM_SWARM_REVIEW_KIND,
-    usage: aggregate.usage,
-    providerResponseId: synthesisResult.providerResponseId,
-    actualCostUsd: aggregate.actualCostUsd,
-    metadata: {
-      advisory: true,
-      marker,
-      promptVersion: GLM_SWARM_PROMPT_VERSION,
-      reviewerThreads: reviewerResults.map((item) => item.thread.id),
-      degradedReviewerThreads: degradedReviewerThreads(reviewerResults),
-      rawOutputRetention: publicRawRetentionSummary(rawRetention),
-      costCapReached,
-    },
-  });
   deps.log(`posted GLM swarm review for ${shortSha}`);
   return { comment, reviewerResults, synthesisResult, rawRetention, aggregate };
 }
