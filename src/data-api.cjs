@@ -94,7 +94,11 @@ function executeStatementWithNodeClient(settings, payload, options = {}) {
         maxBuffer: options.maxBuffer || 16 * 1024 * 1024,
         stdio: ["pipe", "pipe", "pipe"],
       });
-      return JSON.parse(stdout || "{}");
+      // The client writes at least "{}" on success, so no output means it never got a reply.
+      if (!String(stdout || "").trim()) {
+        throw new Error("RDS Data API Node client exited without a response.");
+      }
+      return JSON.parse(stdout);
     } catch (error) {
       if (attempt >= maxAttempts || !isRetriableDataApiError(error)) {
         throw error;

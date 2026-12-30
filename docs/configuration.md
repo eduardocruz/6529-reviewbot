@@ -811,5 +811,7 @@ does not fail the PR review.
 `REVIEWBOT_DATA_API_CLIENT` supports `auto`, `aws-cli`, or `node`. `auto` uses
 the AWS CLI when it is present and falls back to the built-in signed HTTPS
 client when the binary is unavailable, such as in the production App Runner
-image. `AWS_CLI_BIN` is optional. Set it only when the runtime needs a specific
+image. If a connection closes before the reply is complete, the built-in client
+reports an error and does not repeat the statement, because it may already have
+run. `AWS_CLI_BIN` is optional. Set it only when the runtime needs a specific
 AWS CLI binary path.

@@ -8,6 +8,11 @@ stabilized.
 
 ## Unreleased
 
+- Fixed a cut-off RDS Data API reply being read as an empty result
+  ([#465](https://github.com/6529-Collections/6529-reviewbot/issues/465)). The
+  built-in Node client now reports an error when the connection closes before
+  the reply is complete. The statement is not repeated, because it may already
+  have run.
 - Adopted the [Apache License, Version 2.0](LICENSE) and kept the
   [original MIT notice](licenses/MIT.txt) for material published under MIT.
 - Set `enabled: false` in this repository's `.github/6529bot.yml`, so only

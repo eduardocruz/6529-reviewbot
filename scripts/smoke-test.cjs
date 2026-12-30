@@ -6,6 +6,8 @@ const assert = require("assert");
 const childProcess = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
+const http = require("http");
+const https = require("https");
 const os = require("os");
 const path = require("path");
 const sharp = require("sharp");
@@ -31,6 +33,7 @@ const budgetPoliciesCli = require("../bin/apply-budget-policies.cjs");
 const budgetScopesCheck = require("./check-budget-scopes.cjs");
 const budgetPoliciesRunbookContractCheck = require("./check-budget-policies-runbook-contract.cjs");
 const dataApi = require("../src/data-api.cjs");
+const dataApiNodeClient = require("../src/data-api-node-client.cjs");
 const diagnostics = require("../src/diagnostics.cjs");
 const dogfoodTarget = require("../src/dogfood-target.cjs");
 const dogfoodTargetCli = require("../bin/dogfood-target.cjs");
@@ -3099,6 +3102,19 @@ const dataApiFallbackResult = dataApi.executeStatement(
   }
 );
 assert.equal(dataApiFallbackCalls.length, 2);
+let dataApiEmptyOutputCalls = 0;
+assert.throws(
+  () =>
+    dataApi.executeStatement({ region: "us-east-1" }, "insert into example values (1)", [], {
+      client: "node",
+      execFileSync: () => {
+        dataApiEmptyOutputCalls += 1;
+        return "";
+      },
+    }),
+  /exited without a response/
+);
+assert.equal(dataApiEmptyOutputCalls, 1);
 assert.equal(dataApiFallbackResult.records[0][0].longValue, 1);
 let usageWriteCall = null;
 const usageWriteResult = usageLedger.writeUsageEvent(
@@ -7502,6 +7518,7 @@ appServer.handleGitHubWebhook({
   const manifestConversionSummary = await runManifestConversionSmoke();
   assert.equal(manifestConversionSummary.credentials.webhookSecret, "set");
   await runGlmSwarmRunnerSmoke();
+  await runDataApiCutOffSmoke();
   const githubActorContext = await githubActorContextPromise;
   assert.equal(githubActorContext.login, "maintainer");
   assert.equal(githubActorContext.permission, "write");
@@ -10001,6 +10018,53 @@ async function runManifestConversionSmoke() {
     }
   );
   return summary;
+}
+
+// Calls the client with its AWS request redirected to a local server that closes the connection
+// partway through the reply.
+async function runDataApiCutOffSmoke() {
+  const body = JSON.stringify({ records: [[{ longValue: 1 }]] });
+  let cutOff = false;
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-length": Buffer.byteLength(body) });
+    if (cutOff) {
+      res.write(body.slice(0, 10), () => res.destroy());
+      return;
+    }
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const realRequest = https.request;
+  const realEnv = { ...process.env };
+  process.env.AWS_ACCESS_KEY_ID = "test-id";
+  process.env.AWS_SECRET_ACCESS_KEY = "test-secret";
+  https.request = (_url, options, onResponse) =>
+    http.request(`http://127.0.0.1:${server.address().port}/`, options, onResponse);
+  let timer;
+  try {
+    const run = () =>
+      dataApiNodeClient.executeRdsDataStatement({ region: "us-east-1", payload: { sql: "select 1" } });
+    assert.deepEqual(await run(), JSON.parse(body));
+    cutOff = true;
+    const noAnswer = new Promise((resolve) => {
+      timer = setTimeout(resolve, 5000, "no answer");
+    });
+    const error = await Promise.race([run().catch((reason) => reason), noAnswer]);
+    assert.notEqual(error, "no answer", "a cut-off reply must be reported as an error");
+    assert.match(error.message, /aborted/);
+    assert.equal(dataApi.isRetriableDataApiError(error), false);
+  } finally {
+    clearTimeout(timer);
+    https.request = realRequest;
+    for (const name of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]) {
+      if (realEnv[name] === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = realEnv[name];
+      }
+    }
+    server.close();
+  }
 }
 
 async function runGlmSwarmRunnerSmoke() {

@@ -241,6 +241,8 @@ function request(url, options = {}) {
       },
       (res) => {
         const chunks = [];
+        // A connection that closes mid-body errors the response, not the request.
+        res.on("error", reject);
         res.on("data", (chunk) => chunks.push(chunk));
         res.on("end", () =>
           resolve({
